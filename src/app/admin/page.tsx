@@ -6,6 +6,7 @@ import { ref, onValue, set, remove } from 'firebase/database';
 import { auth, db } from '@/lib/firebase';
 import { useAdminGuard } from '@/hooks/useAdminGuard';
 import styles from './admin.module.css';
+import Footer from '@/components/Footer';
 
 import { DayRecord, Holiday, HolidayType, calculateRecordHours, NEW_POLICY_START_DATE } from '@/lib/calculations';
 
@@ -775,6 +776,9 @@ export default function AdminDashboard() {
           </div>
         ))
       )}
+
+      {/* Animated Footer */}
+      <Footer />
     </div>
   );
 }

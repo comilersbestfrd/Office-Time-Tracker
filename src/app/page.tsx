@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import styles from './page.module.css';
+import Footer from '@/components/Footer';
 import { auth, db, googleProvider, logAnalyticsEvent } from '@/lib/firebase';
 import { signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
 import { ref, onValue, set, get } from 'firebase/database';
@@ -4270,6 +4271,9 @@ export default function Home() {
       )}
         </>
       )}
+
+      {/* Animated Footer */}
+      <Footer />
     </div>
   );
 }
