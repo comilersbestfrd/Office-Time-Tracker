@@ -76,6 +76,7 @@ export default function AdminDashboard() {
   const [holidayNameInput, setHolidayNameInput] = useState('');
   const [holidayTypeInput, setHolidayTypeInput] = useState<HolidayType>('half-after-lunch');
   const [holidayScopeInput, setHolidayScopeInput] = useState<string>('all');
+  const [cleanedSundayNotices, setCleanedSundayNotices] = useState<string[]>([]);
 
   // Load user profiles
   useEffect(() => {
@@ -119,10 +120,40 @@ export default function AdminDashboard() {
         return;
       }
       const map: Record<string, DayRecord[]> = {};
+      const sundayAbsentsFound: { uid: string; date: string }[] = [];
+
       Object.keys(data).forEach((uid) => {
         const userRecords = data[uid] || {};
-        map[uid] = Object.values(userRecords);
+        const recordsList: DayRecord[] = Object.values(userRecords);
+
+        recordsList.forEach((r) => {
+          if (r && r.date) {
+            const isSunday = new Date(`${r.date}T00:00:00`).getDay() === 0;
+            if (isSunday && r.status === 'absent') {
+              sundayAbsentsFound.push({ uid, date: r.date });
+            }
+          }
+        });
+
+        // Filter out any mistaken Sunday absent records so they vanish immediately
+        map[uid] = recordsList.filter((r) => {
+          if (!r || !r.date) return false;
+          const isSunday = new Date(`${r.date}T00:00:00`).getDay() === 0;
+          return !(isSunday && r.status === 'absent');
+        });
       });
+
+      // Auto-clear mistaken Sunday absent records from Firebase RTDB
+      if (sundayAbsentsFound.length > 0) {
+        const notices: string[] = [];
+        sundayAbsentsFound.forEach(({ uid, date }) => {
+          set(ref(db, `records/${uid}/${date}`), null).catch(console.error);
+          const label = profiles[uid]?.username || profiles[uid]?.displayName || profiles[uid]?.email || uid.substring(0, 8);
+          notices.push(`Auto-cleared mistaken Absent record on Sunday (${date}) for ${label}`);
+        });
+        setCleanedSundayNotices(notices);
+      }
+
       setRawUsersMap(map);
       setLoading(false);
     }, (err) => {
@@ -243,6 +274,13 @@ export default function AdminDashboard() {
   const handleDeleteRecord = async (uid: string, date: string) => {
     if (!window.confirm(`Delete record for ${date}?`)) return;
     await set(ref(db, `records/${uid}/${date}`), null);
+  };
+
+  const handleRevertToWeeklyOff = async (uid: string, date: string) => {
+    const label = getUserLabel(uid);
+    if (!window.confirm(`Revert record on ${date} to standard Weekly Off for ${label}?`)) return;
+    await set(ref(db, `records/${uid}/${date}`), null);
+    alert(`Record for ${date} cleared. ${label} now has standard Weekly Off on this day.`);
   };
 
   const handleToggleLateApproval = async (uid: string, record: DayRecord) => {
@@ -427,6 +465,45 @@ export default function AdminDashboard() {
         <div className={styles.errorBanner}>
           <span>⚠️</span>
           <p>{error}</p>
+        </div>
+      )}
+
+      {/* Cleaned Sunday Absent Notice Banner */}
+      {cleanedSundayNotices.length > 0 && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '1rem',
+          padding: '1rem 1.25rem',
+          borderRadius: '12px',
+          background: 'rgba(34, 197, 94, 0.12)',
+          border: '1px solid rgba(34, 197, 94, 0.35)',
+          color: '#86efac',
+          marginBottom: '1.5rem',
+          fontSize: '0.9rem'
+        }}>
+          <div>
+            <strong>✅ Mistaken Sunday Absent Automatically Cleared:</strong>
+            <ul style={{ margin: '0.4rem 0 0 1.25rem', padding: 0 }}>
+              {cleanedSundayNotices.map((msg, idx) => (
+                <li key={idx}>{msg} — Restored to Weekly Off (0 pending hours).</li>
+              ))}
+            </ul>
+          </div>
+          <button
+            onClick={() => setCleanedSundayNotices([])}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: '#86efac',
+              cursor: 'pointer',
+              fontSize: '1.25rem',
+              fontWeight: 'bold'
+            }}
+          >
+            &times;
+          </button>
         </div>
       )}
 
@@ -758,6 +835,17 @@ export default function AdminDashboard() {
                               title={rec.isLateApproved ? 'Revoke late approval' : 'Approve late arrival so employee can cover it after 6 PM'}
                             >
                               {rec.isLateApproved ? 'Revoke' : '✅ Approve'}
+                            </button>
+                          )}
+                          {new Date(`${rec.date}T00:00:00`).getDay() === 0 && (
+                            <button
+                              type="button"
+                              className={styles.btnSmallWarning}
+                              onClick={() => handleRevertToWeeklyOff(userData.uid, rec.date)}
+                              title="Revert to standard Weekly Off"
+                              style={{ marginRight: '0.4rem' }}
+                            >
+                              🏖️ Weekly Off
                             </button>
                           )}
                           <button

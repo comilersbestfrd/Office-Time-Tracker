@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { RecordSession, DayRecord, DashboardStats, calculateRecordHours, Holiday } from './calculations';
+import { RecordSession, DayRecord, DashboardStats, calculateRecordHours, Holiday, NEW_POLICY_START_DATE } from './calculations';
 
 const DB_PATH = path.join(process.cwd(), 'data', 'records.json');
 const HOLIDAYS_PATH = path.join(process.cwd(), 'data', 'holidays.json');
@@ -153,6 +153,9 @@ export async function getStats(nowStr?: string): Promise<DashboardStats> {
       presentDays++;
       if (isHalfDay) {
         totalWorkDays += 0.5; // Expected half working day (4h)
+        if (evaluated.date >= NEW_POLICY_START_DATE) {
+          leaveHoursTotal += 4;
+        }
         pendingHoursTotal += (evaluated.pendingHours !== undefined ? evaluated.pendingHours : 0);
       } else if (!isFullHoliday) {
         totalWorkDays += 1; // Expected full working day (8h)
@@ -165,6 +168,9 @@ export async function getStats(nowStr?: string): Promise<DashboardStats> {
       coveredLateMinutesTotal += evaluated.coveredLateMinutes || 0;
       afterSixMinutesTotal += evaluated.afterSixMinutes || 0;
       leaveCoverMinutesTotal += evaluated.leaveCoverMinutes || 0;
+      if (evaluated.date >= NEW_POLICY_START_DATE && (evaluated.approvedLateMinutes || 0) > 0) {
+        leaveHoursTotal += (evaluated.approvedLateMinutes || 0) / 60;
+      }
     } else if (evaluated.status === 'absent') {
       absentDays++;
       if (isHalfDay) {
@@ -200,7 +206,10 @@ export async function getStats(nowStr?: string): Promise<DashboardStats> {
 
   const requiredHoursTotal = totalWorkDays * 8;
   const leaveCoverHoursTotal = parseFloat((leaveCoverMinutesTotal / 60).toFixed(2));
-  const remainingLeaveHours = Math.max(0, parseFloat((leaveHoursTotal - leaveCoverHoursTotal).toFixed(2)));
+  const roundedLeaveHoursTotal = parseFloat(leaveHoursTotal.toFixed(2));
+  const remainingLeaveHours = parseFloat((roundedLeaveHoursTotal - leaveCoverHoursTotal).toFixed(2));
+  const owedLeaveHours = Math.max(0, remainingLeaveHours);
+  pendingHoursTotal = parseFloat((requiredHoursTotal - (hoursWorkedTotal + owedLeaveHours)).toFixed(2));
 
   return {
     totalWorkDays,
@@ -209,13 +218,13 @@ export async function getStats(nowStr?: string): Promise<DashboardStats> {
     weeklyOffDays,
     requiredHoursTotal: parseFloat(requiredHoursTotal.toFixed(2)),
     hoursWorkedTotal: parseFloat(hoursWorkedTotal.toFixed(2)),
-    pendingHoursTotal: parseFloat(pendingHoursTotal.toFixed(2)),
+    pendingHoursTotal,
     totalLateMinutes,
     unapprovedLateMinutesTotal,
     approvedLateMinutesTotal,
     coveredLateMinutesTotal,
     afterSixMinutesTotal,
-    leaveHoursTotal,
+    leaveHoursTotal: roundedLeaveHoursTotal,
     leaveCoverHoursTotal,
     remainingLeaveHours,
   };

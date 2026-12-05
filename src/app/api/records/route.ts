@@ -17,6 +17,10 @@ export async function POST(request: Request) {
     if (!body.date || !body.status) {
       return NextResponse.json({ error: 'Date and Status are required fields' }, { status: 400 });
     }
+    const isSunday = new Date(`${body.date}T00:00:00`).getDay() === 0;
+    if (isSunday && body.status === 'absent') {
+      return NextResponse.json({ error: 'Sunday is a Weekly Off. Absent cannot be marked on Weekly Off without Admin.' }, { status: 403 });
+    }
     const updated = await saveRecord(body);
     return NextResponse.json(updated);
   } catch (error) {

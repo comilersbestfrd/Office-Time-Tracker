@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import styles from './page.module.css';
 import Footer from '@/components/Footer';
-import { auth, db, googleProvider, logAnalyticsEvent } from '@/lib/firebase';
+import { auth, db, googleProvider, logAnalyticsEvent, adminEmails } from '@/lib/firebase';
 import { signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
 import { ref, onValue, set, get } from 'firebase/database';
 import { RecordSession, ShortLeaveSession, DayRecord, DashboardStats, calculateRecordHours, calculateShortLeaveDeduction, Holiday, HolidayType, NEW_POLICY_START_DATE } from '@/lib/calculations';
@@ -78,6 +78,7 @@ export default function Home() {
   // Auth States
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const isUserAdmin = Boolean(user?.email && (adminEmails.includes(user.email) || user.email === ADMIN_EMAIL));
 
   // Username onboarding states
   const [customUsername, setCustomUsername] = useState<string>('');
@@ -94,7 +95,7 @@ export default function Home() {
   const [showManualStartModal, setShowManualStartModal] = useState<boolean>(false);
   const [manualInPunch, setManualInPunch] = useState<string>('');
   const [modalDate, setModalDate] = useState<string>('');
-  type AttendanceChoice = 'present' | 'absent' | 'half-after-lunch' | 'half-before-lunch';
+  type AttendanceChoice = 'present' | 'absent' | 'half-after-lunch' | 'half-before-lunch' | 'weekly-off';
   const [modalAttendanceChoice, setModalAttendanceChoice] = useState<AttendanceChoice>('present');
   const [modalStatus, setModalStatus] = useState<'present' | 'absent' | 'weekly-off' | 'holiday'>('present');
   const [modalHolidayType, setModalHolidayType] = useState<HolidayType | 'none'>('none');
@@ -183,7 +184,10 @@ export default function Home() {
 
       const recordsRes = await fetch('/api/records');
       const recordsData: DayRecord[] = await recordsRes.json();
-      const recalculated = recordsData.map((r) => {
+      const cleanedRecords = Array.isArray(recordsData)
+        ? recordsData.filter((r) => !(new Date(`${r.date}T00:00:00`).getDay() === 0 && r.status === 'absent'))
+        : [];
+      const recalculated = cleanedRecords.map((r) => {
         const matchingHoliday = holidaysData.find((h) => h.date === r.date);
         return calculateRecordHours(r, undefined, defaultDailyRestLimit, matchingHoliday);
       });
@@ -266,7 +270,26 @@ export default function Home() {
       const data = snapshot.val();
       if (data) {
         const list: DayRecord[] = Object.values(data);
-        setRawFirebaseRecords(list);
+
+        // Auto-clean any mistakenly added Sunday absent records from Firebase RTDB
+        list.forEach((r) => {
+          if (r && r.date) {
+            const isSunday = new Date(`${r.date}T00:00:00`).getDay() === 0;
+            if (isSunday && r.status === 'absent') {
+              console.warn(`[Auto-Clean] Removing mistakenly marked Sunday absent record for ${r.date}`);
+              set(ref(db, `records/${user.uid}/${r.date}`), null).catch(console.error);
+            }
+          }
+        });
+
+        // Filter out any mistaken Sunday absent records locally for immediate UI reactivity
+        const cleanedList = list.filter((r) => {
+          if (!r || !r.date) return false;
+          const isSunday = new Date(`${r.date}T00:00:00`).getDay() === 0;
+          return !(isSunday && r.status === 'absent');
+        });
+
+        setRawFirebaseRecords(cleanedList);
       } else {
         setRawFirebaseRecords([]);
         setRecords([]);
@@ -670,15 +693,11 @@ export default function Home() {
         afterSixMinutes = Math.round((now.getTime() - shiftEnd.getTime()) / 60000);
       }
 
-      // Coverage:
+      // Coverage: approved late adds to leave hours, and all post-6PM time deducts from leave hours
       let coveredLateMinutes = 0;
-      let liveLeaveCover = 0;
+      const liveLeaveCover = afterSixMinutes;
       if (isLateApproved && approvedLateMinutes > 0) {
         coveredLateMinutes = Math.min(afterSixMinutes, approvedLateMinutes);
-        liveLeaveCover = Math.max(0, afterSixMinutes - coveredLateMinutes);
-      } else {
-        coveredLateMinutes = 0;
-        liveLeaveCover = afterSixMinutes;
       }
       setLiveAfterSixMins(afterSixMinutes);
       setLiveLeaveCoverMins(liveLeaveCover);
@@ -835,6 +854,10 @@ export default function Home() {
   const handleClockIn = async () => {
     logAnalyticsEvent('clock_in');
     const now = new Date();
+    if (now.getDay() === 0 && !isUserAdmin) {
+      alert('Today is Sunday (Weekly Off). Only an Admin can change Weekly Off values.');
+      return;
+    }
     // Enforce minimum In time: 8:00 AM
     if (now.getHours() < 8) {
       alert('Clock-in is not allowed before 8:00 AM!');
@@ -1438,6 +1461,10 @@ export default function Home() {
 
   // Manual Start Tracker Handler - creates a present record with a custom in-time
   const handleManualStart = async () => {
+    if (new Date().getDay() === 0 && !isUserAdmin) {
+      alert('Today is Sunday (Weekly Off). Only an Admin can change Weekly Off values.');
+      return;
+    }
     if (!manualInPunch) {
       alert('Please specify an In-Punch time!');
       return;
@@ -1481,6 +1508,10 @@ export default function Home() {
   };
 
   const handleMarkAbsentToday = async () => {
+    if (new Date().getDay() === 0 && !isUserAdmin) {
+      alert('Today is Sunday (Weekly Off). Weekly Off values cannot be changed without Admin.');
+      return;
+    }
     const dateStr = getTodayDateString();
     const todayHoliday = holidays.find((h) => h.date === dateStr);
     const holidayType = todayHoliday?.type;
@@ -1574,6 +1605,12 @@ export default function Home() {
   };
 
   const saveRecordApi = async (record: DayRecord) => {
+    const isSunday = new Date(`${record.date}T00:00:00`).getDay() === 0;
+    const isWeeklyOff = isSunday || record.status === 'weekly-off';
+    if (isWeeklyOff && !isUserAdmin) {
+      alert('Sunday is a Weekly Off. Only an Admin can change Weekly Off values.');
+      return;
+    }
     const holiday = holidays.find((h) => h.date === record.date);
     const recordToCalculate: DayRecord = {
       ...record,
@@ -1609,6 +1646,13 @@ export default function Home() {
   };
 
   const handleDeleteRecord = async (date: string) => {
+    const isSunday = new Date(`${date}T00:00:00`).getDay() === 0;
+    const existingRecord = records.find((r) => r.date === date);
+    const isWeeklyOff = isSunday || existingRecord?.status === 'weekly-off';
+    if (isWeeklyOff && !isUserAdmin) {
+      alert('Sunday is a Weekly Off. Only an Admin can change Weekly Off records.');
+      return;
+    }
     if (!confirm(`Are you sure you want to delete the record for ${date}?`)) return;
     if (user) {
       try {
@@ -1666,7 +1710,15 @@ export default function Home() {
 
   // Open modal for editing or new log entry
   const openEditModal = (dateStr: string) => {
+    const isSunday = new Date(`${dateStr}T00:00:00`).getDay() === 0;
     const record = records.find((r) => r.date === dateStr);
+    const isWeeklyOff = isSunday || record?.status === 'weekly-off';
+
+    if (isWeeklyOff && !isUserAdmin) {
+      alert('Sunday is a Weekly Off. Only an Admin can change Weekly Off values.');
+      return;
+    }
+
     setModalDate(dateStr);
     
     // Clear new break inputs
@@ -1678,6 +1730,8 @@ export default function Home() {
       const effectiveType = record.holidayType || existingHoliday?.type;
       if (record.status === 'absent') {
         setModalAttendanceChoice('absent');
+      } else if (record.status === 'weekly-off') {
+        setModalAttendanceChoice('weekly-off');
       } else if (effectiveType === 'half-after-lunch') {
         setModalAttendanceChoice('half-after-lunch');
       } else if (effectiveType === 'half-before-lunch') {
@@ -1881,6 +1935,39 @@ export default function Home() {
       return;
     }
 
+    const dateObj = new Date(`${modalDate}T00:00:00`);
+    const isSunday = dateObj.getDay() === 0;
+    const isWeeklyOff = isSunday || modalStatus === 'weekly-off' || modalAttendanceChoice === 'weekly-off';
+
+    if (isWeeklyOff && !isUserAdmin) {
+      alert('Weekly Off records (Sundays) can only be changed by an Admin.');
+      return;
+    }
+
+    if (modalAttendanceChoice === 'weekly-off') {
+      const record: DayRecord = {
+        date: modalDate,
+        status: 'weekly-off',
+        holidayType: undefined,
+        inTime: null,
+        outTime: null,
+        restSessions: [],
+        restTimeTotal: 0,
+        activeRestStart: null,
+        shortLeaveSessions: [],
+        shortLeaveTotal: 0,
+        activeShortLeaveStart: null,
+        workedHours: 0,
+        pendingHours: 0,
+        notes: modalNotes || 'Weekly Off set by Admin',
+        isLateApproved: false,
+        lateReason: '',
+      };
+      await saveRecordApi(record);
+      setShowModal(false);
+      return;
+    }
+
     const isAbsent = modalAttendanceChoice === 'absent';
     const effectiveHolidayType =
       modalAttendanceChoice === 'half-after-lunch'
@@ -2075,6 +2162,7 @@ export default function Home() {
   const todayDateStr = getTodayDateString();
   const todayHolidayObj = holidays.find((h) => h.date === todayDateStr);
   const todayHolidayType = todayRecord?.holidayType || todayHolidayObj?.type;
+  const isSundayToday = new Date().getDay() === 0;
 
   if (todayRecord) {
     if (todayRecord.status === 'absent') {
@@ -2098,6 +2186,9 @@ export default function Home() {
         clockCardClass = `${styles.clockCard} ${styles.clockCardActiveWork}`;
       }
     }
+  } else if (isSundayToday) {
+    consoleStatusText = 'Weekly Off (Sunday)';
+    consoleStatusClass = styles.statusOffline;
   }
 
   // Filtered records based on selected date range
@@ -2171,6 +2262,9 @@ export default function Home() {
             totalLateMinutes += lateMins;
             if (isLateApproved) {
               approvedLateMinutesTotal += lateMins;
+              if (lateMins > 0) {
+                leaveHoursTotal += lateMins / 60;
+              }
             } else {
               unapprovedLateMinutesTotal += lateMins;
             }
@@ -2183,6 +2277,9 @@ export default function Home() {
             coveredLateMinutesTotal += record.coveredLateMinutes || 0;
             afterSixMinutesTotal += record.afterSixMinutes || 0;
             leaveCoverMinutesTotal += record.leaveCoverMinutes || 0;
+            if ((record.approvedLateMinutes || 0) > 0) {
+              leaveHoursTotal += (record.approvedLateMinutes || 0) / 60;
+            }
           }
         }
       } else if (record.status === 'absent') {
@@ -2224,7 +2321,10 @@ export default function Home() {
 
     const requiredHoursTotal = totalWorkDays * 8;
     const leaveCoverHoursTotal = parseFloat((leaveCoverMinutesTotal / 60).toFixed(2));
-    const remainingLeaveHours = Math.max(0, parseFloat((leaveHoursTotal - leaveCoverHoursTotal).toFixed(2)));
+    const roundedLeaveHoursTotal = parseFloat(leaveHoursTotal.toFixed(2));
+    const remainingLeaveHours = parseFloat((roundedLeaveHoursTotal - leaveCoverHoursTotal).toFixed(2));
+    const owedLeaveHours = Math.max(0, remainingLeaveHours);
+    pendingHoursTotal = requiredHoursTotal - (hoursWorkedTotal + owedLeaveHours);
 
     return {
       totalWorkDays,
@@ -2239,7 +2339,7 @@ export default function Home() {
       approvedLateMinutesTotal,
       coveredLateMinutesTotal,
       afterSixMinutesTotal,
-      leaveHoursTotal,
+      leaveHoursTotal: roundedLeaveHoursTotal,
       leaveCoverHoursTotal,
       remainingLeaveHours,
     };
@@ -2518,17 +2618,40 @@ export default function Home() {
             )}
 
             <div className={styles.clockButtons}>
-              {/* Not clocked in yet */}
-              {(!todayRecord || (todayRecord.status !== 'present' && todayRecord.status !== 'absent' && todayRecord.status !== 'weekly-off')) && (
-                <>
-                  <button className={`${styles.btn} ${styles.btnPrimary}`} onClick={handleClockIn}>
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>
-                    Clock In
-                  </button>
-                  <button className={`${styles.btn} ${styles.btnSecondary}`} onClick={handleMarkAbsentToday}>
-                    Mark Absent
-                  </button>
-                </>
+              {/* If today is Sunday (Weekly Off) and user is not admin, show Weekly Off notice */}
+              {isSundayToday && !isUserAdmin && (!todayRecord || (todayRecord.status !== 'present' && todayRecord.status !== 'absent')) ? (
+                <div style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: '0.4rem',
+                  padding: '0.85rem 1rem',
+                  background: 'rgba(59, 130, 246, 0.08)',
+                  border: '1px solid rgba(59, 130, 246, 0.25)',
+                  borderRadius: '12px',
+                  color: '#93c5fd',
+                  textAlign: 'center',
+                  width: '100%'
+                }}>
+                  <span style={{ fontSize: '1.5rem' }}>🏖️</span>
+                  <strong style={{ fontSize: '0.95rem' }}>Today is Sunday (Weekly Off)</strong>
+                  <span style={{ fontSize: '0.8rem', color: '#cbd5e1' }}>
+                    Office is closed. Only an Admin can change Weekly Off values.
+                  </span>
+                </div>
+              ) : (
+                /* Not clocked in yet */
+                (!todayRecord || (todayRecord.status !== 'present' && todayRecord.status !== 'absent' && todayRecord.status !== 'weekly-off')) && (
+                  <>
+                    <button className={`${styles.btn} ${styles.btnPrimary}`} onClick={handleClockIn}>
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>
+                      Clock In
+                    </button>
+                    <button className={`${styles.btn} ${styles.btnSecondary}`} onClick={handleMarkAbsentToday}>
+                      Mark Absent
+                    </button>
+                  </>
+                )
               )}
 
               {/* Present and tracking */}
@@ -2872,19 +2995,19 @@ export default function Home() {
 
             <div className={`${styles.glass} ${styles.statCard} ${displayStats.pendingHoursTotal > 0 ? styles.statCardPendingPositive : styles.statCardPendingNegative}`}>
               <div className={styles.statCardHeader}>
-                <span>{displayStats.pendingHoursTotal > 0 ? 'Pending Hours' : 'Overtime Hours'}</span>
+                <span>{displayStats.pendingHoursTotal >= 0 ? 'Remaining Hours' : 'Overtime Hours'}</span>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
               </div>
               <div 
                 className={styles.statValue} 
                 style={{ color: displayStats.pendingHoursTotal > 0 ? 'var(--color-absent)' : 'var(--color-present)' }}
               >
-                {displayStats.pendingHoursTotal > 0
+                {displayStats.pendingHoursTotal >= 0
                   ? formatHoursToText(displayStats.pendingHoursTotal)
                   : `+${formatHoursToText(Math.abs(displayStats.pendingHoursTotal))}`}
               </div>
               <div className={styles.statSubtext}>
-                {displayStats.pendingHoursTotal > 0 ? 'Hours remaining to meet quota' : 'Extra hours accumulated'}
+                {displayStats.pendingHoursTotal >= 0 ? 'Total work - (worked + leave remaining)' : 'Extra hours accumulated'}
               </div>
             </div>
 
@@ -2897,14 +3020,16 @@ export default function Home() {
                 className={styles.statValue} 
                 style={{ color: (displayStats.remainingLeaveHours || 0) > 0 ? 'var(--color-warning)' : 'var(--color-present)' }}
               >
-                {formatHoursToText(displayStats.remainingLeaveHours || 0)}
+                {(displayStats.remainingLeaveHours || 0) < 0
+                  ? formatExtraHoursSign(Math.abs(displayStats.remainingLeaveHours || 0))
+                  : formatHoursToText(displayStats.remainingLeaveHours || 0)}
               </div>
               <div className={styles.statSubtext}>
                 {displayStats.leaveCoverHoursTotal && displayStats.leaveCoverHoursTotal > 0
-                  ? `${displayStats.leaveHoursTotal || 0}h quota - ${Math.round((displayStats.leaveCoverHoursTotal || 0) * 60)}m covered post-shift`
+                  ? `${formatHoursToText(displayStats.leaveHoursTotal || 0)} quota - ${Math.round((displayStats.leaveCoverHoursTotal || 0) * 60)}m covered post-shift`
                   : filterEndDate && filterEndDate < NEW_POLICY_START_DATE
                   ? 'Previous month standard record'
-                  : `${displayStats.leaveHoursTotal || 0}h leave quota (0m covered)`}
+                  : `${formatHoursToText(displayStats.leaveHoursTotal || 0)} leave quota (0m covered)`}
               </div>
             </div>
 
@@ -3011,14 +3136,28 @@ export default function Home() {
                       label = 'Weekly Off';
                     }
 
+                    const isWeeklyOffDay = isSunday || record?.status === 'weekly-off';
+                    const isWeeklyOffLocked = isWeeklyOffDay && !isUserAdmin;
+
                     return (
                       <div
                         key={dateStr}
                         className={`${styles.dayCell} ${isToday ? styles.dayCellToday : ''} ${statusClass}`}
-                        onClick={isFuture ? undefined : () => openEditModal(dateStr)}
+                        onClick={
+                          isFuture
+                            ? undefined
+                            : isWeeklyOffLocked
+                            ? () => alert('Sunday is a Weekly Off. Only an Admin can change Weekly Off values.')
+                            : () => openEditModal(dateStr)
+                        }
+                        title={
+                          isWeeklyOffLocked
+                            ? 'Sunday is a Weekly Off. Only an Admin can modify Weekly Off values.'
+                            : undefined
+                        }
                         style={{
                           opacity: isOutOfRange || isFuture ? 0.3 : 1,
-                          cursor: isFuture ? 'not-allowed' : 'pointer'
+                          cursor: isFuture ? 'not-allowed' : isWeeklyOffLocked ? 'not-allowed' : 'pointer'
                         }}
                       >
                         <div className={styles.dayNumber}>{day.getDate()}</div>
@@ -3178,12 +3317,31 @@ export default function Home() {
                           </td>
                           <td>
                             <div className={styles.actionCell}>
-                              <button className={`${styles.btnAction} ${styles.btnEdit}`} onClick={() => openEditModal(record.date)}>
-                                Edit
-                              </button>
-                              <button className={`${styles.btnAction} ${styles.btnDelete}`} onClick={() => handleDeleteRecord(record.date)}>
-                                Delete
-                              </button>
+                              {(() => {
+                                const isRecSunday = new Date(`${record.date}T00:00:00`).getDay() === 0;
+                                const isRecWeeklyOff = isRecSunday || record.status === 'weekly-off';
+                                if (isRecWeeklyOff && !isUserAdmin) {
+                                  return (
+                                    <span
+                                      className={styles.badgeWeeklyOff}
+                                      style={{ padding: '0.35rem 0.6rem', fontSize: '0.75rem', opacity: 0.85, whiteSpace: 'nowrap' }}
+                                      title="Sunday is a Weekly Off. Only an Admin can change Weekly Off values."
+                                    >
+                                      🔒 Weekly Off (Admin Only)
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <>
+                                    <button className={`${styles.btnAction} ${styles.btnEdit}`} onClick={() => openEditModal(record.date)}>
+                                      Edit
+                                    </button>
+                                    <button className={`${styles.btnAction} ${styles.btnDelete}`} onClick={() => handleDeleteRecord(record.date)}>
+                                      Delete
+                                    </button>
+                                  </>
+                                );
+                              })()}
                             </div>
                           </td>
                         </tr>
@@ -3238,6 +3396,9 @@ export default function Home() {
                   <option value="half-after-lunch">🌓 Half Leave - After Lunch (Shift 9 AM - 1 PM · 4h · +4h Leave Hours)</option>
                   <option value="half-before-lunch">🌓 Half Leave - Before Lunch (Shift 2 PM - 6 PM · 4h · +4h Leave Hours)</option>
                   <option value="absent">🔴 Full Day Absent (0h worked · +8h Leave Hours)</option>
+                  {isUserAdmin && (
+                    <option value="weekly-off">🏖️ Weekly Off (0h required · 0h Leave Hours)</option>
+                  )}
                 </select>
               </div>
 

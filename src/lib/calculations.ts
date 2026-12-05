@@ -398,18 +398,12 @@ export function calculateRecordHours(
   }
 
   // Coverage and Leave Deduction calculation:
+  // Approved late arrival adds to leave hours, and all time worked after shift end (6:00 PM) deducts from leave hours.
   let coveredLateMinutes = 0;
-  let leaveCoverMinutes = 0;
+  const leaveCoverMinutes = afterSixMinutes;
 
   if (isLateApproved && approvedLateMinutes > 0) {
-    // Approved late arrival: coverable by working after 6:00 PM
     coveredLateMinutes = Math.min(afterSixMinutes, approvedLateMinutes);
-    leaveCoverMinutes = Math.max(0, afterSixMinutes - coveredLateMinutes);
-  } else {
-    // Unapproved late arrival: cuts from salary, cannot be covered.
-    // Time worked after 6:00 PM directly deducts from leave hours!
-    coveredLateMinutes = 0;
-    leaveCoverMinutes = afterSixMinutes;
   }
 
   // Net shift worked time to reach target required hours
